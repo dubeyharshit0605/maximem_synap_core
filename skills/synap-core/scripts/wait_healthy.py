@@ -3,7 +3,8 @@
 
 The first start takes a while: it builds (or pulls) the image, generates the database passwords,
 downloads the embedding model (about 2.3 GiB, once) and creates the schema. This script polls
-quietly, prints one progress line when something changes, and stops when /health answers ok.
+quietly, prints one progress line when something changes, and stops when /health answers 200
+with status "ok" and edition "core".
 
     python3 scripts/wait_healthy.py                              # from the folder that holds deploy/
     python3 scripts/wait_healthy.py --project synap-core --timeout 3600
@@ -70,6 +71,15 @@ def health(url: str) -> tuple[int, str]:
         return 0, ""
 
 
+def is_core_ready(body: str) -> bool:
+    """Another service on the same port can also return HTTP 200."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("edition") == "core" and data.get("status") == "ok"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--file", default="deploy/docker-compose.yml")
@@ -80,13 +90,18 @@ def main() -> None:
     base = ["docker", "compose"] + (["-p", args.project] if args.project else []) + ["-f", args.file]
 
     start, last, last_progress, warned_empty = time.time(), "", 0.0, False
+    warned_health = False
     while time.time() - start < args.timeout:
         status, body = health(args.url)
-        if status == 200:
-            print(f"[OK] healthy after {int(time.time() - start)}s: {body.strip()[:80]}")
+        if status == 200 and is_core_ready(body):
+            print(f"[OK] healthy after {int(time.time() - start)}s: Synap Core is ready")
             print("RESULT: PASS")
             print("EXIT CODE: 0")
             sys.exit(0)
+        if status == 200 and not warned_health:
+            print('[WARN] /health returned 200 without status "ok" and edition "core". '
+                  'Check --url and SYNAP_PORT. Still waiting.', flush=True)
+            warned_health = True
 
         rows = parse_ps(run(base + ["ps", "-a", "--format", "json"]))
         state = {r.get("Service"): (r.get("State"), r.get("ExitCode"), r.get("Health")) for r in rows}

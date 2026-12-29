@@ -4,7 +4,7 @@ Covers:
 - parse_ps(): JSON array format (old Compose), line-delimited JSON format (new Compose), empty/malformed input
 - health(): 200 OK, HTTP errors, connection failures
 - main():
-  - Exit 0: server responds 200 OK within timeout -> RESULT: PASS, EXIT CODE: 0
+  - Exit 0: /health reports a ready Core server within the timeout -> RESULT: PASS, EXIT CODE: 0
   - Exit 1: container restarting in a loop or failed -> RESULT: FAIL service <name> failed, EXIT CODE: 1
   - Exit 1: first-start service failure includes helpful guidance
   - Exit 2: timeout expires before healthy -> RESULT: FAIL timed out, EXIT CODE: 2
@@ -100,6 +100,30 @@ def test_main_exits_0_when_healthy(wait_mod, capsys):
         assert "EXIT CODE: 0" in out
 
 
+@pytest.mark.parametrize("body", [
+    "<html>Another service</html>",
+    "[]",
+    '{"status": "ok"}',
+    '{"status": "ok", "edition": "cloud"}',
+    '{"status": "not_ready", "edition": "core"}',
+])
+def test_unexpected_200_keeps_polling_until_core_is_ready(wait_mod, capsys, body):
+    ready = '{"edition":"core","status":"ok","version":"1"}'
+    with patch.object(wait_mod, "health", side_effect=[(200, body), (200, body), (200, ready)]) as health, \
+         patch.object(wait_mod, "run", return_value="[]"), \
+         patch("time.sleep"), \
+         patch("sys.argv", ["wait_healthy.py", "--timeout", "30"]):
+        with pytest.raises(SystemExit) as exc:
+            wait_mod.main()
+
+    assert exc.value.code == 0
+    assert health.call_count == 3
+    out = capsys.readouterr().out
+    assert out.count("[WARN]") == 1
+    assert body not in out
+    assert out.endswith("RESULT: PASS\nEXIT CODE: 0\n")
+
+
 def test_main_exits_1_when_service_is_restarting(wait_mod, capsys):
     restarting_ps = '[{"Service": "synap", "State": "restarting", "ExitCode": 1, "Health": ""}]'
 
@@ -132,7 +156,12 @@ def test_main_exits_1_when_first_start_fails_and_warns(wait_mod, capsys):
         assert "EXIT CODE: 1" in out
 
 
-def test_main_exits_2_on_timeout(wait_mod, capsys):
+@pytest.mark.parametrize("response", [
+    (0, ""),
+    (503, '{"status": "not_ready", "edition": "core"}'),
+    (200, '{"status": "ok", "edition": "cloud"}'),
+])
+def test_main_exits_2_on_timeout(wait_mod, capsys, response):
     # Simulate time advancing past timeout immediately
     times = [100.0, 100.0, 200.0]  # start, check, expired
 
@@ -144,7 +173,7 @@ def test_main_exits_2_on_timeout(wait_mod, capsys):
     with patch("time.time", side_effect=fake_time), \
          patch("time.sleep", return_value=None), \
          patch.object(wait_mod, "run", return_value=running_ps), \
-         patch.object(wait_mod, "health", return_value=(0, "")), \
+         patch.object(wait_mod, "health", return_value=response), \
          patch("sys.argv", ["wait_healthy.py", "--timeout", "10"]):
         with pytest.raises(SystemExit) as exc:
             wait_mod.main()
@@ -153,3 +182,4 @@ def test_main_exits_2_on_timeout(wait_mod, capsys):
         assert "[ERROR] not healthy after 10s" in out
         assert "RESULT: FAIL timed out waiting for the server" in out
         assert "EXIT CODE: 2" in out
+        assert "RESULT: PASS" not in out
